@@ -333,7 +333,7 @@ def init_db():
 
     cur.execute('''CREATE TABLE IF NOT EXISTS tq_accounts (
         id INT AUTO_INCREMENT PRIMARY KEY,
-        account_name VARCHAR(100) NOT NULL COMMENT '账户别名',
+        account_name VARCHAR(100) NOT NULL COMMENT '账户显示名(已废弃别名, 直接=天勤用户名)',
         tq_username VARCHAR(100) NOT NULL COMMENT '天勤用户名',
         tq_password VARCHAR(100) NOT NULL COMMENT '天勤密码',
         status TINYINT DEFAULT 1,
@@ -399,7 +399,7 @@ def init_db():
         pw = hashlib.sha256('admin123'.encode()).hexdigest()
         cur.execute("INSERT INTO users (username,password_hash,is_admin) VALUES ('admin',%s,1)", (pw,))
     if not db_one("SELECT 1 FROM tq_accounts"):
-        cur.execute("INSERT INTO tq_accounts (account_name,tq_username,tq_password) VALUES ('猪八戒','zhubajie',%s)", (encrypt_secret('jinhu303'),))
+        cur.execute("INSERT INTO tq_accounts (account_name,tq_username,tq_password) VALUES ('zhubajie','zhubajie',%s)", (encrypt_secret('jinhu303'),))
     if not db_one("SELECT 1 FROM modules"):
         cur.execute("INSERT INTO modules (module_name,module_key,service_name,route_path,icon,sort_order) VALUES "
                     "('行情看板','quotes','stock-app-01','/',%s,1),"
@@ -1166,7 +1166,11 @@ def logout():
 @app.route('/app')
 @login_required
 def app_main():
-    return render_main_shell()
+    # [2026-10-28] 壳页禁缓存: 壳页内嵌 JS(导航徽标轮询等)经常迭代, 浏览器缓存旧壳页会导致
+    # "改了没生效"(切模块只换 iframe src 不重载壳页, 旧 JS 能一直跑)。no-cache=每次用前必回验。
+    resp = Response(render_main_shell())
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 SHELL_TEMPLATE = r'''<!DOCTYPE html>
 <html lang="zh"><head>
@@ -1341,18 +1345,50 @@ function prewarmFutures(){
 }
 setTimeout(prewarmFutures, 300);
 // —— 形态总数徽标(2026-10-14 需求): "技术分析"菜单项后面的总数, 即使在地别的模块也可见 ——
-// 单一数据源(2026-10-17 用户裁定): 数字=服务端 _pat_total_refresh 聚合值, 页面顶栏徽标/
-// 右下角悬浮球/预警明细也全部调同一个接口(GET /api/gw/stocktech/api/pattern_total)取这个值,
-// 四处永远同数。这里 20s 轮询; 超过 90s 没更新(聚合线程异常)则变灰提示陈旧。
+// [2026-10-27 口径回改(用户裁定)]: 数字=技术分析页本地"选中产品的主连+子合约"累加(与页面
+// 顶栏徽标同数), 由页面每拍 postMessage 实时同步 + localStorage('techPatPageTotal') 兜底。
+// [2026-10-28 修"切走后徽标冻结"(用户反馈: 切到别的模块徽标一动不动, 切回来立马变)]:
+// 页面同步值只在【页面仍打开、postMessage 持续到达】的短窗口(45s)内优先——页面开着时
+// patCheck 每拍都重写缓存=持续续期, 不受影响; 一旦离开页面, 缓存最多 45s 就过期,
+// 立刻回退服务端全局聚合(GET /api/gw/stocktech/api/pattern_total, 20s 轮询, 服务端
+// 5s 一拍纯内存聚合, 持续变动)。原先 10 分钟冻结窗口里徽标定格在离开瞬间的值不动,
+// 且进页瞬间(数据未算完)同步的 0 会被冻结 10 分钟, 与"后台监控实时可变"的需求相悖。
+var _navPatFromPage=false;
+function _navPatPageCache(){
+  try{
+    var raw=localStorage.getItem('techPatPageTotal'); if(!raw) return null;
+    var o=JSON.parse(raw);
+    if(!o||typeof o.t!=='number') return null;
+    if(Date.now()-(o.ts||0)>45000) return null;   // [2026-10-28] 超 45s 未同步视为过期(离开页面后尽快回退全局轮询, 不再冻结)
+    return o;
+  }catch(e){ return null; }
+}
+function navPatSet(n, extraTitle){
+  var el=document.getElementById('navPatTotal'); if(!el) return;
+  el.textContent=String(n);
+  el.classList.remove('stale');
+  el.title='形态总数(技术分析·选中产品的主连+子合约累加, 与页面顶栏同数)'+(extraTitle||'');
+}
+(function(){ var _c=_navPatPageCache(); if(_c){ _navPatFromPage=true; navPatSet(_c.t, ' · 页面同步缓存'); } })();
+window.addEventListener('message', function(e){
+  var d=e.data;
+  if(!d||d.type!=='techPatTotal'||typeof d.total!=='number') return;
+  _navPatFromPage=true; navPatSet(d.total);
+});
 function patTotalTick(){
+  if(_navPatFromPage){                       // 页面口径接管后不再被全局轮询覆盖
+    var _pc=_navPatPageCache();
+    if(_pc){ return; }                        // 页面缓存仍新鲜: 保持页面值
+    _navPatFromPage=false;                    // 页面长期未同步(未打开技术分析) -> 回退全局轮询
+  }
   fetch('/api/gw/stocktech/api/pattern_total',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
     var el=document.getElementById('navPatTotal'); if(!el) return;
     if(d&&d.ok){
       el.textContent=String(d.total);
       var stale=(d.age<0)||(d.age>90);
       el.classList.toggle('stale',stale);
-      el.title='形态总数(技术分析)'+(stale?' · 数据陈旧':'')+' · 更新于 '+(d.updated_at||'--')
-        +' · 覆盖 '+d.ready+'/'+d.scope+' 个标的 · 服务端聚合(与页面顶栏/悬浮球同源)';
+      el.title='形态总数(技术分析·后台监控: 全标的聚合, 切出页面45秒后启用)'+(stale?' · 数据陈旧':'')+' · 更新于 '+(d.updated_at||'--')
+        +' · 覆盖 '+d.ready+'/'+d.scope+' 个标的 · 服务端聚合';
     }
   }).catch(function(){});
 }
@@ -1702,9 +1738,10 @@ function removeUserRole(uid,rid){
 
 // === 天勤账户 ===
 function addAcc(){
-  api('/admin/api/account_add',{name:document.getElementById('accName').value,user:document.getElementById('accUser').value,pass:document.getElementById('accPw').value},loadTab)
+  api('/admin/api/account_add',{user:document.getElementById('accUser').value,pass:document.getElementById('accPw').value},loadTab)
 }
 function toggleAcc(id,s){api('/admin/api/account_toggle',{id:id,status:s},loadTab)}
+function deleteAcc(id){if(confirm('确定删除该天勤账号? 此操作不可恢复'))api('/admin/api/account_delete',{id:id},loadTab)}
 
 // === 模块权限 ===
 function loadUserPerms(){
@@ -1827,17 +1864,17 @@ def admin_role_perms():
 @app.route('/admin/api/accounts')
 @admin_required
 def admin_accounts():
-    rows = db_execute("SELECT id,account_name,tq_username,status,expiry,product_type,expire_checked_at "
+    rows = db_execute("SELECT id,tq_username,status,expiry,product_type,expire_checked_at "
                       "FROM tq_accounts ORDER BY id")
-    h = '<div class="form-row"><input id="accName" placeholder="账户别名"><input id="accUser" placeholder="天勤用户名"><input id="accPw" type="password" placeholder="天勤密码"><button class="btn-primary" onclick="addAcc()">新增</button></div>'
+    h = '<div class="form-row"><input id="accUser" placeholder="天勤用户名"><input id="accPw" type="password" placeholder="天勤密码"><button class="btn-primary" onclick="addAcc()">新增</button></div>'
     h += ('<div style="font-size:14px;color:var(--muted);margin:6px 0 2px">'
           '到期时间由后台每 5 分钟从天勤拉取写入；剩余 ≤ 阈值(默认3天, 可配置)的账户，'
           '该账户所属用户下次登录会收到提醒。</div>')
-    h += '<table><tr><th>ID</th><th>别名</th><th>天勤账号</th><th>版本</th><th>到期时间</th><th>剩余</th><th>状态</th><th>操作</th></tr>'
+    h += '<table><tr><th>序号</th><th>天勤账号</th><th>版本</th><th>到期时间</th><th>剩余</th><th>状态</th><th>操作</th></tr>'
     now = datetime.now()
-    for r in rows:
-        aid, name, uname, status, expiry, ptype = r[0], r[1], r[2], r[3], r[4], r[5] or ''
-        checked = r[6].strftime('%m-%d %H:%M') if r[6] else '—'
+    for seq, r in enumerate(rows, 1):
+        aid, uname, status, expiry, ptype = r[0], r[1], r[2], r[3], r[4] or ''
+        checked = r[5].strftime('%m-%d %H:%M') if r[5] else '—'
         if expiry is None:
             exp_s, left_s, left_cls = '<span class="yellow">未探测</span>', '—', ''
         else:
@@ -1854,11 +1891,12 @@ def admin_accounts():
         st = ('<span class="green">正常</span>' if status else '<span class="red">禁用</span>')
         if expiry is not None and expiry <= now:
             st = '<span class="red">已过期(自动停用)</span>'
-        h += (f'<tr><td>{aid}</td><td>{name}</td><td>{uname}</td>'
+        h += (f'<tr><td>{seq}</td><td>{uname}</td>'
               f'<td>{ptype or "-"}</td><td>{exp_s}</td>'
               f'<td class="{left_cls}" title="最后检查 {checked}">{left_s}</td>'
               f'<td>{st}</td>'
-              f'<td><button onclick="toggleAcc({aid},{0 if status else 1})">{"禁用" if status else "启用"}</button></td></tr>')
+              f'<td><button onclick="toggleAcc({aid},{0 if status else 1})">{"禁用" if status else "启用"}</button> '
+              f'<button class="btn-danger" onclick="deleteAcc({aid})">删除</button></td></tr>')
     h += '</table>'
     return jsonify({'code':0,'html':h})
 
@@ -2190,14 +2228,15 @@ def account_add():
     验证有效则 status=1(纳入有效账户/同步缓存), 验证失败则 status=0 标记待修。
     stock_app 的同步账户缓存刷新线程会周期性发现新增的有效账户并加入缓存列表、唤醒暂停的下载。"""
     d = request.get_json(force=True)
-    name, user, pwd = d.get('name',''), d.get('user',''), d.get('pass','')
-    if not name or not user or not pwd:
-        return jsonify({'code':-1,'msg':'账户名/用户名/密码均必填'})
+    user, pwd = d.get('user',''), d.get('pass','')
+    if not user or not pwd:
+        return jsonify({'code':-1,'msg':'用户名/密码均必填'})
     cur = db_execute("SELECT 1 FROM tq_accounts WHERE tq_username=%s", (user,))
     if cur:
         return jsonify({'code':-1,'msg':'该天勤用户名已存在'})
+    # 别名字段已废弃: account_name 直接等于天勤用户名, 系统内显示名统一用它
     db_execute("INSERT INTO tq_accounts (account_name,tq_username,tq_password) VALUES (%s,%s,%s)",
-               (name, user, encrypt_secret(pwd)))
+               (user, user, encrypt_secret(pwd)))
     new_id = db_one("SELECT id FROM tq_accounts WHERE tq_username=%s", (user,))[0]
     try:
         exp, ptype, days = _tq_auth_expiry(user, pwd)
@@ -2218,6 +2257,16 @@ def account_add():
 def account_toggle():
     d = request.get_json(force=True)
     db_execute("UPDATE tq_accounts SET status=%s WHERE id=%s",(d['status'],d['id']))
+    return jsonify({'code':0})
+
+@app.route('/admin/api/account_delete', methods=['POST'])
+@admin_required
+def account_delete():
+    d = request.get_json(force=True)
+    aid = d['id']
+    # user_accounts 无外键级联, 先清关联再删主记录, 避免留下孤儿绑定
+    db_execute("DELETE FROM user_accounts WHERE account_id=%s", (aid,))
+    db_execute("DELETE FROM tq_accounts WHERE id=%s", (aid,))
     return jsonify({'code':0})
 
 @app.route('/admin/api/account_assign', methods=['POST'])
@@ -2271,7 +2320,9 @@ def main():
     print(f"[心跳] 已启动 (间隔{HEARTBEAT_INTERVAL}s)")
     threading.Thread(target=account_expiry_checker, daemon=True).start()
     print(f"[账户到期] 定时刷新已启动 (间隔{ACCOUNT_EXPIRY_INTERVAL}s)")
-    app.run(host='0.0.0.0', port=CENTER_PORT, debug=False, use_reloader=False)
+    # 2026-11-04: 补 threaded=True —— 单线程时一个慢请求(盘中代理/轮询)会阻塞
+    # 全部其它请求(含导航跳转), 表现为"点模块十几秒才切换"。
+    app.run(host='0.0.0.0', port=CENTER_PORT, debug=False, use_reloader=False, threaded=True)
 
 if __name__ == '__main__':
     try:
