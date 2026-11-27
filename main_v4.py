@@ -1223,8 +1223,11 @@ body.topbar-hidden .topbar-restore{display:flex}
 .topbar select:focus{outline:none;border-color:var(--accent)}
 .logout{color:#ff8a8a;text-decoration:none;font-size:15px;font-weight:600;padding:8px 14px;border-radius:10px;border:1px solid rgba(255,138,138,.3);transition:.2s}
 .logout:hover{background:rgba(255,138,138,.12)}
-.content{flex:1;overflow:auto;padding:0}
+.content{flex:1;overflow:auto;padding:0;position:relative}
 .content iframe{width:100%;height:100%;border:none;display:block;background:#0b1120}
+/* [2026-11-17] 期货监控独立常驻 iframe: 切走隐藏不销毁, 切回瞬时显示(数据后台轮询保持更新)。
+   两层 iframe 重叠, 靠 display 切换; 常驻层默认隐藏, 首次切到期货监控才加载 src。 */
+#contentFrameFk{position:absolute;inset:0;display:none}
 .mask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:90}
 @media(max-width:1024px){
   body{font-size:20px}
@@ -1272,23 +1275,64 @@ body.topbar-hidden .topbar-restore{display:flex}
     </div>
   </div>
   <div class="topbar-restore" id="topbarRestore" onclick="toggleTopbar()" title="展开顶栏">▼ 顶栏已收起 · 点击展开</div>
-  <div class="content"><iframe id="contentFrame" src="/api/gw/quotes/?tq_acct=__CUR_ACCT__"></iframe></div>
+  <div class="content">
+    <iframe id="contentFrame" src="/api/gw/quotes/?tq_acct=__CUR_ACCT__"></iframe>
+    <iframe id="contentFrameFk" data-loaded="0" src="about:blank"></iframe>
+  </div>
 </div>
 <script>
 var currentModule='quotes',currentRoute='/';
-function switchModule(key,route){currentModule=key;currentRoute=route;document.querySelectorAll('.nav-item').forEach(function(n){n.classList.remove('active');});document.querySelector('[data-key="'+key+'"]').classList.add('active');loadContent();}
-function loadContent(){
-  if(currentModule==='admin'){document.getElementById('contentFrame').src='/admin';return;}
+// [2026-11-17] 期货监控独立常驻 iframe: 该模块数据装在浏览器内存里(3s 轮询), 若随普通 iframe
+// 每次切走销毁, 切回就得重拉 today API(冷缓存 2.4s)。改为常驻: 切走只 display:none, 页面/JS/数据
+// 全保留, 后台轮询继续跑, 切回 display:block 瞬时可见。其它模块仍共用 contentFrame(行为不变)。
+function _fkAcctName(){
   var select=document.getElementById('acctSelect');
-  var acctName=(select.options[select.selectedIndex]?select.options[select.selectedIndex].text.split(' (')[0]:'')||'';
+  return (select.options[select.selectedIndex]?select.options[select.selectedIndex].text.split(' (')[0]:'')||'';
+}
+function _fkGwUrl(){
+  var acctName=_fkAcctName();
+  var u='/api/gw/futureskline/?tq_acct='+encodeURIComponent(acctName);
+  if(currentRoute && currentRoute!=='/') u='/api/gw/futureskline'+currentRoute+'?tq_acct='+encodeURIComponent(acctName);
+  return u;
+}
+function switchModule(key,route){
+  currentModule=key;currentRoute=route;
+  document.querySelectorAll('.nav-item').forEach(function(n){n.classList.remove('active');});
+  document.querySelector('[data-key="'+key+'"]').classList.add('active');
+  loadContent();
+}
+function loadContent(){
+  var gen=document.getElementById('contentFrame'), fk=document.getElementById('contentFrameFk');
+  if(currentModule==='futureskline'){
+    // 期货监控: 显示常驻层; 仅首次(或账户切换后)加载 src, 之后不再重设 -> 不销毁页面
+    gen.style.display='none';
+    fk.style.display='block';
+    if(fk.getAttribute('data-loaded')!=='1'){
+      fk.src=_fkGwUrl();
+      fk.setAttribute('data-loaded','1');
+    }
+    return;
+  }
+  // 其它模块: 隐藏常驻层, 走原通用 iframe(每次重建)
+  if(fk){ fk.style.display='none'; }
+  gen.style.display='block';
+  if(currentModule==='admin'){gen.src='/admin';return;}
+  var acctName=_fkAcctName();
   var gwUrl='/api/gw/'+currentModule+'/?tq_acct='+encodeURIComponent(acctName);
   if(currentRoute!=='/')gwUrl='/api/gw/'+currentModule+currentRoute+'?tq_acct='+encodeURIComponent(acctName);
-  document.getElementById('contentFrame').src=gwUrl;
+  gen.src=gwUrl;
 }
 function switchAccount(){
   var select=document.getElementById('acctSelect');
   var acctId=select.value, acctName=(select.options[select.selectedIndex]?select.options[select.selectedIndex].text.split(' (')[0]:'')||'';
-  fetch('/api/account/switch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account_id:parseInt(acctId),account_name:acctName})}).then(function(r){return r.json();}).then(function(d){if(d.code==0){loadContent();prewarmFutures();}});
+  fetch('/api/account/switch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account_id:parseInt(acctId),account_name:acctName})}).then(function(r){return r.json();}).then(function(d){
+    if(d.code==0){
+      // 账户切换: 常驻监控层失效重载(数据按账户隔离, 不能沿用旧账户内存)
+      var fk=document.getElementById('contentFrameFk');
+      if(fk){ fk.setAttribute('data-loaded','0'); fk.src='about:blank'; }
+      loadContent();prewarmFutures();
+    }
+  });
 }
 document.querySelector('[data-key="quotes"]')?.classList?.add('active');
 function toggleMenu(){var s=document.getElementById('sidebar'),m=document.getElementById('mask');s.classList.toggle('open');m.classList.toggle('show');}
@@ -1633,15 +1677,21 @@ def api_gateway(module_key, sub_path):
             body = body.replace(b"'/api/", b"'" + gw_pfx + b"/api/")
             body = body.replace(b'href="/option-expiry"', b'href="' + gw_pfx + b'/option-expiry"')
             body = body.replace(b'href=\'/option-expiry\'', b'href=\'' + gw_pfx + b'/option-expiry\'')
-        # 页面/静态资源浏览器缓存: 仅对 html 整页与静态资源(JS/CSS/图片/字体)加缓存头,
-        # 实时数据 API(JSON)原样不动 -> 不影响既有逻辑与实时行情。
-        # 下游已自带 Cache-Control 时保留(本代理默认不透传下游头, 故此处一般为空)。
+        # [2026-11-16 修复] 页面/静态资源浏览器缓存策略:
+        # 🔴 HTML 整页一律 no-cache —— 网关用 Response() 重建响应会丢掉下游自带的
+        # Cache-Control(如 shortquant/futureskline 页面加的 no-cache), 旧逻辑在此处又统一加
+        # public,max-age=300, 导致用户改完代码/标注后立即刷新拿到缓存旧页面: 短线量化标注
+        # "刷新后标记消失/取消后仍在"的根因即此(直连 5088 正常, 走网关 :9000 被缓存)。
+        # 静态资源(JS/CSS/图片/字体)仍长缓存不影响性能; 实时数据 API(JSON)原样不动。
         resp_obj = Response(body, status=resp.status_code, content_type=content_type)
-        if "Cache-Control" not in resp_obj.headers and resp_obj.status_code < 400:
+        if resp_obj.status_code < 400:
             _ct = (content_type or "").lower()
             if "text/html" in _ct:
-                resp_obj.headers["Cache-Control"] = "public, max-age=300"
-            elif any(t in _ct for t in ("javascript", "css", "image/", "font/")):
+                resp_obj.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+                resp_obj.headers["Pragma"] = "no-cache"
+                resp_obj.headers["Expires"] = "0"
+            elif "Cache-Control" not in resp_obj.headers and any(
+                    t in _ct for t in ("javascript", "css", "image/", "font/")):
                 resp_obj.headers["Cache-Control"] = "public, max-age=86400"
         return resp_obj
     except Exception as e:
